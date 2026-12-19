@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "io.github.ae2wichinese.smoke.fixture",
+  "compatibilityLevel": "JAVA_8",
+  "mixins": ["WebStackMixin"]
+}

@@ -1,0 +1,9 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "io.github.ae2wichinese.mixin",
+  "refmap": "mixins.ae2wichinese.refmap.json",
+  "compatibilityLevel": "JAVA_8",
+  "mixins": [],
+  "injectors": {"defaultRequire": 1}
+}

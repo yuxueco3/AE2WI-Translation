@@ -1,0 +1,649 @@
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
+plugins {
+    id 'java-library'
+    id 'com.gtnewhorizons.retrofuturagradle' version '1.4.6'
+}
+
+group = 'io.github.ae2wichinese'
+def releaseVersion = providers.gradleProperty('releaseVersion').orElse('0.1.0').get()
+if (!(releaseVersion ==~ /[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.-]+)?/)) {
+    throw new GradleException("Invalid releaseVersion: ${releaseVersion}")
+}
+version = releaseVersion
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_1_8
+    targetCompatibility = JavaVersion.VERSION_1_8
+    toolchain { languageVersion = JavaLanguageVersion.of(8) }
+    withSourcesJar()
+}
+
+minecraft {
+    mcVersion = '1.7.10'
+}
+
+def kiwiTranslationCommit = providers.gradleProperty('kiwiTranslationCommit').get().toLowerCase(Locale.ROOT)
+def ae2wiCommit = providers.gradleProperty('ae2wiCommit').get().toLowerCase(Locale.ROOT)
+if (!(kiwiTranslationCommit ==~ /[0-9a-f]{40}/) || !(ae2wiCommit ==~ /[0-9a-f]{40}/)) {
+    throw new GradleException('kiwiTranslationCommit and ae2wiCommit must be complete 40-character commit SHAs')
+}
+
+def upstreamResourceDirectory = layout.buildDirectory.dir('generated/upstreamResources')
+def kiwiSourceArchive = layout.buildDirectory.file("upstream/translation-of-gtnh-${kiwiTranslationCommit}.zip")
+def ae2wiSourceArchive = layout.buildDirectory.file("upstream/ae2wi-${ae2wiCommit}.zip")
+def ae2wiCoreSourceArchive = layout.buildDirectory.file("upstream/ae2wi-core-for-${ae2wiCommit}.zip")
+def ae2wiResolutionFile = layout.buildDirectory.file("upstream/ae2wi-${ae2wiCommit}.resolved.properties")
+def ae2wiRuntimeJar = layout.buildDirectory.file('verification/ae2webintegration-runtime.jar')
+def kiwiBundle = layout.buildDirectory.file('generated/upstreamResources/assets/ae2wichinese/upstream/kiwi-translations.zip')
+def upstreamNotice = layout.buildDirectory.file('generated/upstreamResources/META-INF/ae2wichinese/UPSTREAM-NOTICES.txt')
+def upstreamRepositoryLicense = layout.buildDirectory.file('generated/upstreamResources/META-INF/ae2wichinese/UPSTREAM-REPOSITORY-LICENSE.txt')
+def upstreamProperties = layout.buildDirectory.file('generated/upstreamResources/META-INF/ae2wichinese/upstream-sources.properties')
+
+sourceSets.main.resources.srcDir(upstreamResourceDirectory)
+
+def sha256 = { File file ->
+    MessageDigest digest = MessageDigest.getInstance('SHA-256')
+    file.withInputStream { input ->
+        byte[] buffer = new byte[16384]
+        int count
+        while ((count = input.read(buffer)) != -1) digest.update(buffer, 0, count)
+    }
+    digest.digest().collect { String.format('%02x', it & 0xff) }.join()
+}
+
+def githubApiJson = { String path, boolean allowMissing = false ->
+    String url = "https://api.github.com/repos/kuba6000/AE2-Web-Integration${path}"
+    int attempt = 0
+    while (attempt < 5) {
+        attempt++
+        HttpURLConnection connection = null
+        try {
+            connection = (HttpURLConnection) new URL(url).openConnection()
+            connection.connectTimeout = 15000
+            connection.readTimeout = 60000
+            connection.setRequestProperty('Accept', 'application/vnd.github+json')
+            connection.setRequestProperty('X-GitHub-Api-Version', '2022-11-28')
+            connection.setRequestProperty('User-Agent', 'AE2WI-Translation-build')
+            String githubToken = System.getenv('GITHUB_TOKEN')
+            if (githubToken) connection.setRequestProperty('Authorization', "Bearer ${githubToken}")
+            int status = connection.responseCode
+            if (status == HttpURLConnection.HTTP_NOT_FOUND && allowMissing) return null
+            InputStream response = status >= 400 ? connection.errorStream : connection.inputStream
+            String body = response == null ? '' : response.withCloseable { new String(it.bytes, 'UTF-8') }
+            if (status < 200 || status >= 300) {
+                if (status == 429 || status >= 500) throw new IOException("GitHub API returned HTTP ${status}: ${body}")
+                throw new GradleException("GitHub API request failed with HTTP ${status}: ${url}: ${body}")
+            }
+            return new groovy.json.JsonSlurper().parseText(body)
+        } catch (IOException e) {
+            if (attempt == 5) throw new GradleException("GitHub API request failed after ${attempt} attempts: ${url}", e)
+            logger.warn("GitHub API attempt ${attempt}/5 failed; retrying: ${e.message}")
+            Thread.sleep(attempt * 1000L)
+        } finally {
+            connection?.disconnect()
+        }
+    }
+}
+
+def downloadArchive = { File archive, String expectedSha256, Number expectedSize, String url, Number maxBytes, Map<String, String> headers ->
+    archive.parentFile.mkdirs()
+    File checksumFile = new File(archive.parentFile, archive.name + '.sha256')
+    if (archive.isFile()) {
+        String cachedSha256 = sha256(archive)
+        String recordedSha256 = checksumFile.isFile() ? checksumFile.getText('UTF-8').trim() : null
+        boolean shaMatches = expectedSha256 != null
+            ? cachedSha256 == expectedSha256
+            : (recordedSha256 == null || cachedSha256 == recordedSha256)
+        boolean sizeMatches = expectedSize == null || archive.length() == expectedSize.longValue()
+        if (shaMatches && sizeMatches) {
+            if (recordedSha256 == null) checksumFile.setText(cachedSha256 + '\n', 'UTF-8')
+            return cachedSha256
+        }
+    }
+    File temporary = new File(archive.parentFile, archive.name + '.part')
+    if (!temporary.isFile() && archive.isFile() && expectedSize != null && archive.length() < expectedSize.longValue())
+        Files.copy(archive.toPath(), temporary.toPath())
+    int attempt = 0
+    while (attempt < 8) {
+        attempt++
+        HttpURLConnection connection = null
+        try {
+            long start = temporary.isFile() ? temporary.length() : 0L
+            if (start > maxBytes) {
+                temporary.delete()
+                start = 0L
+            }
+            connection = (HttpURLConnection) new URL(url).openConnection()
+            connection.connectTimeout = 15000
+            connection.readTimeout = 300000
+            connection.instanceFollowRedirects = true
+            connection.setRequestProperty('User-Agent', 'AE2WI-Translation-build')
+            headers.each { key, value -> connection.setRequestProperty(key, value) }
+            if (start > 0) connection.setRequestProperty('Range', "bytes=${start}-")
+            int status = connection.responseCode
+            if (status == 416 && start > 0) {
+                String actual = sha256(temporary)
+                boolean validSha = expectedSha256 == null || actual == expectedSha256
+                boolean validSize = expectedSize == null || temporary.length() == expectedSize.longValue()
+                if (validSha && validSize) {
+                    Files.move(temporary.toPath(), archive.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    checksumFile.setText(actual + '\n', 'UTF-8')
+                    return actual
+                }
+                temporary.delete()
+                throw new IOException("Server rejected resume offset ${start} for ${url}")
+            }
+            if (status != HttpURLConnection.HTTP_OK && status != HttpURLConnection.HTTP_PARTIAL)
+                throw new IOException("Unexpected HTTP status ${status} downloading ${url}")
+            boolean append = status == HttpURLConnection.HTTP_PARTIAL && start > 0
+            long responseExpectedSize = -1L
+            if (status == HttpURLConnection.HTTP_PARTIAL) {
+                def range = connection.getHeaderField('Content-Range') =~ /\/(\d+)$/
+                if (range.find()) responseExpectedSize = range.group(1).toLong()
+            } else if (connection.getContentLengthLong() >= 0) {
+                responseExpectedSize = connection.getContentLengthLong()
+            }
+            connection.inputStream.withCloseable { input ->
+                (append ? new FileOutputStream(temporary, true) : new FileOutputStream(temporary, false)).withCloseable { output ->
+                    byte[] buffer = new byte[16384]
+                    int count
+                    while ((count = input.read(buffer)) != -1) {
+                        if (temporary.length() + count > maxBytes)
+                            throw new GradleException("Upstream download exceeds ${maxBytes} bytes: ${url}")
+                        output.write(buffer, 0, count)
+                    }
+                }
+            }
+            if (responseExpectedSize >= 0 && temporary.length() != responseExpectedSize)
+                throw new IOException("Incomplete upstream download (${temporary.length()} of ${responseExpectedSize} bytes): ${url}")
+            if (expectedSize != null && temporary.length() != expectedSize.longValue())
+                throw new IOException("Unexpected upstream size (${temporary.length()} of ${expectedSize} bytes): ${url}")
+            String actual = sha256(temporary)
+            if (expectedSha256 != null && actual != expectedSha256)
+                throw new GradleException("SHA-256 mismatch for ${url}: ${actual}")
+            Files.move(temporary.toPath(), archive.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            checksumFile.setText(actual + '\n', 'UTF-8')
+            return actual
+        } catch (GradleException e) {
+            if (e.message?.startsWith('SHA-256 mismatch') || e.message?.startsWith('Upstream download exceeds')) throw e
+            if (attempt == 8) throw new GradleException("Unable to download pinned upstream after ${attempt} attempts: ${url}", e)
+            logger.warn("Upstream download attempt ${attempt}/8 failed; preserving partial data for resume: ${e.message}")
+        } catch (IOException e) {
+            if (attempt == 8) throw new GradleException("Unable to download pinned upstream after ${attempt} attempts: ${url}", e)
+            logger.warn("Upstream download attempt ${attempt}/8 failed; preserving partial data for resume: ${e.message}")
+        } finally {
+            connection?.disconnect()
+        }
+    }
+}
+
+def downloadKiwiSource = tasks.register('downloadKiwiTranslationSource') {
+    inputs.property('translationCommit', kiwiTranslationCommit)
+    outputs.file(kiwiSourceArchive)
+    doLast {
+        String archiveSha256 = downloadArchive(kiwiSourceArchive.get().asFile, null, null,
+            "https://codeload.github.com/Kiwi233/Translation-of-GTNH/zip/${kiwiTranslationCommit}",
+            50L * 1024 * 1024, [:])
+        logger.lifecycle("Downloaded Kiwi source at ${kiwiTranslationCommit} (SHA-256 ${archiveSha256})")
+    }
+}
+
+def downloadAe2wiSource = tasks.register('downloadAe2wiSource') {
+    inputs.property('ae2wiCommit', ae2wiCommit)
+    outputs.files(ae2wiSourceArchive, ae2wiCoreSourceArchive, ae2wiResolutionFile)
+    doLast {
+        File parentArchiveFile = ae2wiSourceArchive.get().asFile
+        File coreArchiveFile = ae2wiCoreSourceArchive.get().asFile
+        File resolutionFile = ae2wiResolutionFile.get().asFile
+        if (parentArchiveFile.isFile() && coreArchiveFile.isFile() && resolutionFile.isFile()) {
+            Properties cached = new Properties()
+            resolutionFile.withInputStream { cached.load(it) }
+            if ((cached.getProperty('ae2wi.commit') == null || cached.getProperty('ae2wi.commit') == ae2wiCommit)
+                    && cached.getProperty('ae2wi.source.sha256') == sha256(parentArchiveFile)
+                    && cached.getProperty('ae2wi.core.source.sha256') == sha256(coreArchiveFile)) {
+                if (cached.getProperty('ae2wi.commit') == null) {
+                    resolutionFile.setText("ae2wi.commit=${ae2wiCommit}\n" + resolutionFile.getText('UTF-8'), 'UTF-8')
+                }
+                logger.lifecycle("Reusing resolved AE2WI source and release metadata for ${ae2wiCommit}")
+                return
+            }
+        }
+
+        def parentCommit = githubApiJson("/git/commits/${ae2wiCommit}")
+        def parentTree = githubApiJson("/git/trees/${parentCommit.tree.sha}")
+        if (parentTree.truncated) throw new GradleException("GitHub returned a truncated tree for AE2WI ${ae2wiCommit}")
+        def coreEntry = parentTree.tree.find { it.path == 'core' }
+        if (coreEntry == null || coreEntry.type != 'commit' || coreEntry.mode != '160000'
+                || !(coreEntry.sha ==~ /[0-9a-f]{40}/)) {
+            throw new GradleException("AE2WI commit ${ae2wiCommit} has no valid core submodule gitlink")
+        }
+        String ae2wiCoreCommit = coreEntry.sha
+
+        def tagRefs = githubApiJson('/git/matching-refs/tags/')
+        if (!(tagRefs instanceof Collection)) throw new GradleException('GitHub returned an invalid AE2WI tag list')
+        List<String> matchingTags = tagRefs.findAll {
+            it.ref?.startsWith('refs/tags/') && it.ref.endsWith('1.7.10')
+                && it.object?.type == 'commit' && it.object.sha == ae2wiCommit
+        }.collect { it.ref.substring('refs/tags/'.length()) }
+
+        if (matchingTags.isEmpty()) {
+            ProcessBuilder gitCommand = new ProcessBuilder('git', '-c', 'credential.interactive=never', 'ls-remote', '--tags',
+                'https://github.com/kuba6000/AE2-Web-Integration.git').redirectErrorStream(true)
+            gitCommand.environment().put('GIT_TERMINAL_PROMPT', '0')
+            Process git
+            try {
+                git = gitCommand.start()
+            } catch (IOException e) {
+                throw new GradleException("Git is required to resolve annotated AE2WI release tags for ${ae2wiCommit}", e)
+            }
+            if (!git.waitFor(120, java.util.concurrent.TimeUnit.SECONDS)) {
+                git.destroyForcibly()
+                throw new GradleException('Timed out while resolving AE2WI release tags with git ls-remote')
+            }
+            String refs = git.inputStream.withCloseable { new String(it.bytes, 'UTF-8') }
+            if (git.exitValue() != 0) throw new GradleException("git ls-remote failed while resolving AE2WI release tags: ${refs}")
+            Map<String, String> tagObjects = [:]
+            Map<String, String> peeledTags = [:]
+            refs.eachLine { line ->
+                String[] fields = line.split('\\t', 2)
+                if (fields.length != 2 || !fields[1].startsWith('refs/tags/')) return
+                String name = fields[1].substring('refs/tags/'.length())
+                if (name.endsWith('^{}')) peeledTags[name.substring(0, name.length() - 3)] = fields[0]
+                else tagObjects[name] = fields[0]
+            }
+            matchingTags = tagObjects.keySet().findAll { name ->
+                name.endsWith('1.7.10') && (peeledTags[name] ?: tagObjects[name]) == ae2wiCommit
+            }
+        }
+
+        def runtimeRelease
+        String runtimeReleaseTag
+        for (String tag : matchingTags) {
+            String encodedTag = java.net.URLEncoder.encode(tag, 'UTF-8').replace('+', '%20')
+            def release = githubApiJson("/releases/tags/${encodedTag}", true)
+            if (release != null) {
+                runtimeRelease = release
+                runtimeReleaseTag = tag
+                break
+            }
+        }
+        if (runtimeRelease == null) {
+            throw new GradleException("No official Minecraft 1.7.10 release points to AE2WI commit ${ae2wiCommit}; refusing to smoke-test a different runtime")
+        }
+        def runtimeAssets = runtimeRelease.assets.findAll {
+            it.name.toLowerCase(Locale.ROOT).startsWith('ae2webintegration-')
+                && it.name.toLowerCase(Locale.ROOT).endsWith('.jar')
+                && !it.name.toLowerCase(Locale.ROOT).endsWith('-sources.jar')
+                && !it.name.toLowerCase(Locale.ROOT).contains('icon-generator')
+        }
+        if (runtimeAssets.size() != 1) {
+            throw new GradleException("Expected one AE2WI runtime JAR in release ${runtimeReleaseTag}, found ${runtimeAssets*.name}")
+        }
+        def runtimeAsset = runtimeAssets.first()
+        String releaseJarSha256 = runtimeAsset.digest?.startsWith('sha256:')
+            ? runtimeAsset.digest.substring('sha256:'.length()).toLowerCase(Locale.ROOT)
+            : null
+        if (releaseJarSha256 != null && !(releaseJarSha256 ==~ /[0-9a-f]{64}/))
+            throw new GradleException("Invalid GitHub SHA-256 digest for release asset ${runtimeAsset.name}")
+
+        String parentArchiveSha256 = downloadArchive(parentArchiveFile, null, null,
+            "https://codeload.github.com/kuba6000/AE2-Web-Integration/zip/${ae2wiCommit}",
+            50L * 1024 * 1024, [:])
+        String coreArchiveSha256 = downloadArchive(coreArchiveFile, null, null,
+            "https://codeload.github.com/kuba6000/AE2-Web-Integration/zip/${ae2wiCoreCommit}",
+            50L * 1024 * 1024, [:])
+        resolutionFile.setText("""ae2wi.commit=${ae2wiCommit}
+ae2wi.core.commit=${ae2wiCoreCommit}
+ae2wi.source.sha256=${parentArchiveSha256}
+ae2wi.core.source.sha256=${coreArchiveSha256}
+ae2wi.release.tag=${runtimeReleaseTag}
+ae2wi.release.asset.id=${runtimeAsset.id}
+ae2wi.release.jar.name=${runtimeAsset.name}
+ae2wi.release.jar.size=${runtimeAsset.size}
+ae2wi.release.jar.sha256=${releaseJarSha256 ?: ''}
+""", 'UTF-8')
+    }
+}
+
+def verifyAe2wiSource = tasks.register('verifyAe2wiSource') {
+    dependsOn(downloadAe2wiSource)
+    inputs.property('ae2wiCommit', ae2wiCommit)
+    inputs.file(ae2wiSourceArchive)
+    inputs.file(ae2wiCoreSourceArchive)
+    inputs.file(ae2wiResolutionFile)
+    doLast {
+        Properties upstream = new Properties()
+        ae2wiResolutionFile.get().asFile.withInputStream { upstream.load(it) }
+        String ae2wiCoreCommit = upstream.getProperty('ae2wi.core.commit')
+        ZipFile parent = new ZipFile(ae2wiSourceArchive.get().asFile)
+        String parentRoot
+        try {
+            List<? extends ZipEntry> entries = Collections.list(parent.entries())
+            ZipEntry modules = entries.find { it.name.endsWith('/.gitmodules') }
+            ZipEntry settings = entries.find { it.name.endsWith('/settings.gradle') }
+            if (modules == null || settings == null) throw new GradleException('AE2WI source archive is missing submodule/build metadata')
+            String submodules = parent.getInputStream(modules).withCloseable { new String(it.bytes, 'UTF-8') }
+            String settingsText = parent.getInputStream(settings).withCloseable { new String(it.bytes, 'UTF-8') }
+            if (!submodules.contains('path = core') || !settingsText.contains("include ':core'"))
+                throw new GradleException('Pinned AE2WI source no longer declares the expected core submodule')
+            parentRoot = modules.name.substring(0, modules.name.indexOf('/'))
+        } finally {
+            parent.close()
+        }
+
+        ZipFile core = new ZipFile(ae2wiCoreSourceArchive.get().asFile)
+        try {
+            List<? extends ZipEntry> entries = Collections.list(core.entries())
+            ZipEntry webHandler = entries.find { it.name.endsWith('/src/main/java/pl/kuba6000/ae2webintegration/core/http/WebHandler.java') }
+            if (webHandler == null) throw new GradleException("AE2WI core source has no WebHandler.java: ${ae2wiCoreCommit}")
+            String coreRoot = webHandler.name.substring(0, webHandler.name.indexOf('/'))
+            if (!parentRoot.startsWith('AE2-Web-Integration-') || !coreRoot.startsWith('AE2-Web-Integration-'))
+                throw new GradleException('Unexpected AE2WI source archive roots')
+            String source = core.getInputStream(webHandler).withCloseable { new String(it.bytes, 'UTF-8') }
+            if (!source.contains('private static void serveAsset(')
+                    || !source.contains('WebHandler.class.getResourceAsStream(path)')) {
+                throw new GradleException("AE2WI WebHandler source no longer matches the adapter target (core commit ${ae2wiCoreCommit})")
+            }
+            List<String> frontendSources = [
+                'app/i18n.ts', 'app/preferences.ts', 'app/resource-helpers.ts', 'app/theme-dialog.ts',
+                'login.ts', 'themes/default/translations.ts', 'themes/default/web-settings.ts'
+            ]
+            List<String> missing = frontendSources.findAll { relative ->
+                !entries.any { it.name.endsWith('/src/main/typescript/' + relative) }
+            }
+            if (!missing.isEmpty())
+                throw new GradleException("Pinned AE2WI source moved/removed adapted frontend modules: ${missing}")
+            logger.lifecycle("Verified AE2WI commit ${ae2wiCommit} and linked core ${ae2wiCoreCommit}: WebHandler and ${frontendSources.size()} frontend modules")
+        } finally {
+            core.close()
+        }
+    }
+}
+
+def downloadAe2wiRuntime = tasks.register('downloadAe2wiRuntime') {
+    dependsOn(downloadAe2wiSource)
+    inputs.property('ae2wiCommit', ae2wiCommit)
+    inputs.file(ae2wiResolutionFile)
+    outputs.file(ae2wiRuntimeJar)
+    doLast {
+        Properties upstream = new Properties()
+        ae2wiResolutionFile.get().asFile.withInputStream { upstream.load(it) }
+        String releaseAssetId = upstream.getProperty('ae2wi.release.asset.id')
+        String releaseJarSha256 = upstream.getProperty('ae2wi.release.jar.sha256')
+        long releaseJarSize = upstream.getProperty('ae2wi.release.jar.size').toLong()
+        String runtimeReleaseTag = upstream.getProperty('ae2wi.release.tag')
+        File runtimeFile = ae2wiRuntimeJar.get().asFile
+        if (!runtimeFile.isFile() && releaseJarSha256) {
+            File cachedMatch = runtimeFile.parentFile.listFiles()?.find {
+                it.isFile() && it.name.toLowerCase(Locale.ROOT).endsWith('.jar')
+                    && it.length() == releaseJarSize && sha256(it) == releaseJarSha256
+            }
+            if (cachedMatch != null) {
+                Files.copy(cachedMatch.toPath(), runtimeFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                logger.lifecycle("Reusing verified AE2WI runtime cache ${cachedMatch.name}")
+            }
+        }
+        Map<String, String> runtimeHeaders = [
+            'Accept': 'application/octet-stream',
+            'X-GitHub-Api-Version': '2022-11-28'
+        ]
+        String githubToken = System.getenv('GITHUB_TOKEN')
+        if (githubToken) runtimeHeaders['Authorization'] = "Bearer ${githubToken}"
+        String actualSha256 = downloadArchive(runtimeFile, releaseJarSha256, releaseJarSize,
+            "https://api.github.com/repos/kuba6000/AE2-Web-Integration/releases/assets/${releaseAssetId}",
+            64L * 1024 * 1024, runtimeHeaders)
+        logger.lifecycle("Verified AE2WI ${runtimeReleaseTag} runtime asset ${releaseAssetId} (SHA-256 ${actualSha256})")
+    }
+}
+
+def bundleKiwiTranslations = tasks.register('bundleKiwiTranslations') {
+    dependsOn(downloadKiwiSource, downloadAe2wiRuntime)
+    inputs.property('translationCommit', kiwiTranslationCommit)
+    inputs.property('ae2wiCommit', ae2wiCommit)
+    inputs.file(kiwiSourceArchive)
+    inputs.file(ae2wiResolutionFile)
+    inputs.file(ae2wiRuntimeJar)
+    outputs.files(kiwiBundle, upstreamNotice, upstreamRepositoryLicense, upstreamProperties)
+    doLast {
+        File archiveFile = kiwiSourceArchive.get().asFile
+        Properties upstream = new Properties()
+        ae2wiResolutionFile.get().asFile.withInputStream { upstream.load(it) }
+        String ae2wiCoreCommit = upstream.getProperty('ae2wi.core.commit')
+        String ae2wiSourceArchiveSha256 = upstream.getProperty('ae2wi.source.sha256')
+        String ae2wiCoreSourceArchiveSha256 = upstream.getProperty('ae2wi.core.source.sha256')
+        String ae2wiReleaseTag = upstream.getProperty('ae2wi.release.tag')
+        String ae2wiReleaseAssetId = upstream.getProperty('ae2wi.release.asset.id')
+        String ae2wiReleaseJarSha256 = sha256(ae2wiRuntimeJar.get().asFile)
+        String kiwiTranslationArchiveSha256 = sha256(archiveFile)
+        File bundleFile = kiwiBundle.get().asFile
+        bundleFile.parentFile.mkdirs()
+        File temporaryBundle = new File(bundleFile.parentFile, bundleFile.name + '.part')
+        temporaryBundle.delete()
+        Map<String, byte[]> selected = new TreeMap<>()
+        String repositoryLicenseText
+        ZipFile source = new ZipFile(archiveFile)
+        try {
+            List<? extends ZipEntry> sourceEntries = Collections.list(source.entries())
+            ZipEntry licenseEntry = sourceEntries.find { !it.directory && it.name.endsWith('/LICENSE') }
+            if (licenseEntry == null) throw new GradleException("Kiwi source archive has no root LICENSE: ${kiwiTranslationCommit}")
+            repositoryLicenseText = source.getInputStream(licenseEntry).withCloseable {
+                new String(it.bytes, 'UTF-8')
+            }
+            sourceEntries.sort { a, b -> a.name <=> b.name }.each { entry ->
+                if (entry.directory) return
+                String name = entry.name.replace('\\', '/')
+                int rootEnd = name.indexOf('/')
+                if (rootEnd < 0) return
+                String path = name.substring(rootEnd + 1)
+                String target = null
+                if (path.matches('assets/[^/]+/lang/zh_CN\\.lang')) {
+                    target = path
+                } else if (path.matches('config/txloader/(load|forceload)/.+/lang/zh_CN\\.lang')) {
+                    target = path
+                } else {
+                    def resourceMatch = path =~ 'resources/[^/]*\\[([A-Za-z0-9_.-]+)\\]/lang/zh_CN\\.lang'
+                    if (resourceMatch.matches()) {
+                        target = "assets/${resourceMatch.group(1).toLowerCase(Locale.ROOT)}/lang/zh_CN.lang"
+                    } else if (path == 'GregTech.lang') {
+                        target = 'GregTech.lang'
+                    } else if (path.matches('zh_CN_GT[^/]*\\.lang')) {
+                        target = 'GregTech_zh_CN.lang'
+                    }
+                }
+                if (target != null) {
+                    if (entry.size > 10L * 1024 * 1024) throw new GradleException("Translation entry exceeds 10 MiB: ${name}")
+                    byte[] content = source.getInputStream(entry).withCloseable { input -> input.bytes }
+                    selected[target] = content
+                }
+            }
+        } finally {
+            source.close()
+        }
+        if (selected.isEmpty()) throw new GradleException("No supported zh_CN language resources found in ${kiwiTranslationCommit}")
+        long expandedBytes = selected.values().sum { it.length } as long
+        if (expandedBytes > 32L * 1024 * 1024) throw new GradleException('Selected translation resources exceed 32 MiB')
+        Map<String, Integer> categoryCounts = [
+            modLanguageFiles: selected.keySet().count { it.startsWith('assets/') },
+            txloaderLoad: selected.keySet().count { it.startsWith('config/txloader/load/') },
+            txloaderForceLoad: selected.keySet().count { it.startsWith('config/txloader/forceload/') },
+            gregTechLanguageFiles: selected.keySet().count { it == 'GregTech.lang' || it == 'GregTech_zh_CN.lang' }
+        ]
+        ZipOutputStream output = new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(temporaryBundle)))
+        try {
+            selected.each { path, content ->
+                ZipEntry entry = new ZipEntry(path)
+                entry.time = 0L
+                output.putNextEntry(entry)
+                output.write(content)
+                output.closeEntry()
+            }
+        } finally {
+            output.close()
+        }
+        Files.move(temporaryBundle.toPath(), bundleFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+
+        File notice = upstreamNotice.get().asFile
+        notice.parentFile.mkdirs()
+        notice.setText("""Bundled language resources
+
+Translation-of-GTNH commit ${kiwiTranslationCommit}
+Source: https://github.com/Kiwi233/Translation-of-GTNH/tree/${kiwiTranslationCommit}
+Source archive SHA-256: ${kiwiTranslationArchiveSha256}
+Selected resources: ${selected.size()} language/config files (${expandedBytes} uncompressed bytes):
+- Mod language files: ${categoryCounts.modLanguageFiles}
+- txloader load overrides: ${categoryCounts.txloaderLoad}
+- txloader forceload overrides: ${categoryCounts.txloaderForceLoad}
+- GregTech language configs: ${categoryCounts.gregTechLanguageFiles}
+
+The upstream README states that its translation content is licensed under CC BY-NC-SA 4.0:
+https://creativecommons.org/licenses/by-nc-sa/4.0/
+Project-wide credits listed by that README: Kiwi, MuXiu1997, ChromicRedBrick, Sky_Cat, huajijam,
+BloCamLimb, JackMeds, YPXxiao, Wired, albus12138, iouter, wumingzhiren, anti, Yesterday, TOCN,
+and doctormdk. The README also thanks contributors on Paratranz:
+https://paratranz.cn/projects/4964/members
+This is project-level attribution only; the upstream archive contains no per-file author or license
+mapping, and the credits do not identify who authored each selected entry. The README notes that some
+translations build on mod-provided translations with unknown authors. The repository-root MIT license
+does not resolve that file-level ambiguity. This build selects and repackages language/config files;
+it does not include upstream scripts, quests, fonts, or other non-language assets. Resource paths may
+be normalized for the server-side dictionary; translation text is not intentionally edited.
+
+The upstream repository-root LICENSE is included verbatim as
+META-INF/ae2wichinese/UPSTREAM-REPOSITORY-LICENSE.txt. It is included for transparency and does not
+establish which license applies to each language file.
+
+AE2 Web Integration compatibility target commit: ${ae2wiCommit}
+Core submodule commit: ${ae2wiCoreCommit}
+Source: https://github.com/kuba6000/AE2-Web-Integration/tree/${ae2wiCommit}
+Core source: https://github.com/kuba6000/AE2-Web-Integration/tree/${ae2wiCoreCommit}
+Official release: ${ae2wiReleaseTag}
+Official runtime asset ID: ${ae2wiReleaseAssetId}
+Official runtime JAR SHA-256: ${ae2wiReleaseJarSha256}
+""", 'UTF-8')
+        File repositoryLicense = upstreamRepositoryLicense.get().asFile
+        repositoryLicense.parentFile.mkdirs()
+        repositoryLicense.setText(repositoryLicenseText, 'UTF-8')
+        File metadata = upstreamProperties.get().asFile
+        metadata.parentFile.mkdirs()
+        metadata.setText("""kiwi.commit=${kiwiTranslationCommit}
+kiwi.sha256=${kiwiTranslationArchiveSha256}
+ae2wi.commit=${ae2wiCommit}
+ae2wi.core.commit=${ae2wiCoreCommit}
+ae2wi.source.sha256=${ae2wiSourceArchiveSha256}
+ae2wi.core.source.sha256=${ae2wiCoreSourceArchiveSha256}
+ae2wi.release.tag=${ae2wiReleaseTag}
+ae2wi.release.asset=${ae2wiReleaseAssetId}
+ae2wi.release.jar.sha256=${ae2wiReleaseJarSha256}
+""", 'UTF-8')
+        logger.lifecycle("Bundled ${selected.size()} Kiwi commit ${kiwiTranslationCommit} language files (${expandedBytes} bytes)")
+    }
+}
+
+repositories {
+    mavenCentral()
+    maven { url = 'https://nexus.gtnewhorizons.com/repository/public/' }
+    maven {
+        url = 'https://maven.cleanroommc.com'
+        content { includeGroup 'io.github.legacymoddingmc' }
+    }
+}
+
+dependencies {
+    implementation('com.github.GTNewHorizons:Applied-Energistics-2-Unofficial:rv3-beta-1095-GTNH:dev') { transitive = false }
+    compileOnly('io.github.legacymoddingmc:unimixins:0.3.1:dev') { transitive = false }
+    annotationProcessor('io.github.legacymoddingmc:unimixins:0.3.1:dev') { transitive = false }
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation('io.github.legacymoddingmc:unimixins:0.3.1:dev') { transitive = false }
+    testRuntimeOnly 'org.lwjgl.lwjgl:lwjgl:2.9.3'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+compileJava {
+    dependsOn tasks.generateForgeSrgMappings
+    options.compilerArgs += [
+        '-AreobfSrgFile=' + tasks.generateForgeSrgMappings.mcpToSrg.get().asFile,
+        '-AoutRefMapFile=' + layout.buildDirectory.file('generated/mixins.ae2wichinese.refmap.json').get().asFile
+    ]
+}
+
+processResources {
+    dependsOn(bundleKiwiTranslations)
+    inputs.property 'version', project.version
+    filesMatching('mcmod.info') { expand version: project.version }
+    from(rootProject.file('LICENSE')) {
+        into 'META-INF/ae2wichinese'
+        rename { 'PROJECT-LICENSE-MIT.txt' }
+    }
+}
+
+tasks.named('sourcesJar') {
+    dependsOn(bundleKiwiTranslations)
+    from(rootProject.file('LICENSE')) {
+        into 'META-INF/ae2wichinese'
+        rename { 'PROJECT-LICENSE-MIT.txt' }
+    }
+}
+
+jar {
+    from(layout.buildDirectory.file('generated/mixins.ae2wichinese.refmap.json'))
+    manifest.attributes(
+        'FMLCorePlugin': 'io.github.ae2wichinese.mixin.EarlyLoader',
+        'FMLCorePluginContainsFMLMod': 'true',
+        'ForceLoadAsMod': 'true'
+    )
+}
+
+def smokeMixinRuntime = tasks.register('smokeMixinRuntime', Jar) {
+    archiveFileName = 'mixin-runtime.jar'
+    destinationDirectory = layout.buildDirectory.dir('smoke')
+    from { zipTree(configurations.testRuntimeClasspath.find { it.name.startsWith('unimixins-') }) }
+    // Standalone LaunchWrapper test: run Mixin without FML auto-discovering the UniMixins core plugin.
+    exclude 'META-INF/MANIFEST.MF', 'META-INF/*.SF', 'META-INF/*.RSA', 'META-INF/*.DSA'
+}
+
+def smokeWebRuntime = tasks.register('smokeWebRuntime', Jar) {
+    dependsOn(verifyAe2wiSource)
+    if (!project.hasProperty('webIntegrationJar')) dependsOn(downloadAe2wiRuntime)
+    archiveFileName = 'web-runtime.jar'
+    destinationDirectory = layout.buildDirectory.dir('smoke')
+    from {
+        File runtimeJar = project.hasProperty('webIntegrationJar')
+            ? file(project.property('webIntegrationJar'))
+            : ae2wiRuntimeJar.get().asFile
+        zipTree(runtimeJar)
+    }
+    exclude 'META-INF/MANIFEST.MF', 'META-INF/*.SF', 'META-INF/*.RSA', 'META-INF/*.DSA'
+}
+
+tasks.register('mixinSmokeTest', JavaExec) {
+    dependsOn testClasses, smokeMixinRuntime, verifyAe2wiSource, smokeWebRuntime
+    javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(8) }
+    classpath = sourceSets.test.runtimeClasspath.filter { !it.name.startsWith('unimixins-') } + files(smokeMixinRuntime, smokeWebRuntime)
+    mainClass = 'net.minecraft.launchwrapper.Launch'
+    args '--tweakClass', 'io.github.ae2wichinese.bootstrap.SmokeTweaker'
+    systemProperty 'mixin.env.disableRefMap', 'true'
+    systemProperty 'mixin.debug.countInjections', 'true'
+    workingDir layout.buildDirectory.dir('smoke/run')
+    doFirst { workingDir.mkdirs() }
+    if (project.hasProperty('translationSource')) systemProperty 'ae2wichinese.translationSource', project.property('translationSource')
+    systemProperty 'ae2wichinese.upstream', 'true'
+    systemProperty 'ae2wichinese.webTestDirectory', layout.buildDirectory.dir('web-test').get().asFile.absolutePath
+}
+
+def webTranslationTest = tasks.register('webTranslationTest', Exec) {
+    dependsOn tasks.named('mixinSmokeTest')
+    workingDir projectDir
+    commandLine 'node', 'src/test/javascript/web-translations.mjs'
+}
+
+check.dependsOn mixinSmokeTest
+check.dependsOn webTranslationTest

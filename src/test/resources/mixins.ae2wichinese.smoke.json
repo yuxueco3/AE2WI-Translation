@@ -1,0 +1,8 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "io.github.ae2wichinese.mixin",
+  "compatibilityLevel": "JAVA_8",
+  "mixins": ["StringTranslateMixin", "AEStackMixin"],
+  "injectors": {"defaultRequire": 1}
+}

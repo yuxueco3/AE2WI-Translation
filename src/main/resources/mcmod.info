@@ -1,0 +1,11 @@
+[
+  {
+    "modid": "ae2wichinese",
+    "name": "AE2 Web Integration Chinese",
+    "description": "Scoped Chinese web item/fluid names and a client name exporter for GTNH 2.9.0.",
+    "version": "${version}",
+    "mcversion": "1.7.10",
+    "authorList": [],
+    "dependencies": ["appliedenergistics2"]
+  }
+]
